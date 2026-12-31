@@ -343,4 +343,75 @@ final class JwksVerifierTest extends TestCase
 
         self::assertNull(JwksVerifier::peekUnverifiedJwtClaims('not-a-jwt'));
     }
+
+    public function testFailureBackoffIsRespectedOnUnknownKidWhenEligibleStaleKeysExist(): void
+    {
+        $now = 1_700_000_000.0;
+        $key1 = JwtTestHelper::generateEs256KeyPair('kid_1');
+        $key2 = JwtTestHelper::generateEs256KeyPair('kid_2');
+
+        /** @var string $mode */
+        $mode = 'key1';
+        $transport = new MockHttpTransport(
+            static function (RecordedRequest $_req) use (&$mode, $key1, $key2): HttpResponse {
+                if ($mode === 'fail') {
+                    return new HttpResponse(503, [], '{"error":{"code":"upstream_down","message":"down"}}');
+                }
+                if ($mode === 'both') {
+                    return MockHttpTransport::jsonResponse(['keys' => [$key1['jwk'], $key2['jwk']]]);
+                }
+
+                return MockHttpTransport::jsonResponse(['keys' => [$key1['jwk']]]);
+            },
+        );
+
+        $verifier = new JwksVerifier(
+            jwksUrl: self::JWKS_URL,
+            cacheTtlMs: 300_000,
+            maxStaleMs: 3_600_000,
+            kidMissCooldownMs: 30_000,
+            failureBackoffMs: 30_000,
+            transport: $transport,
+            clock: static function () use (&$now): float {
+                return $now;
+            },
+        );
+
+        $token1 = JwtTestHelper::signEs256Jwt(
+            ['alg' => 'ES256', 'kid' => 'kid_1'],
+            ['sub' => 'prn_1', 'exp' => (int) $now + 10_000, 'anon' => true],
+            $key1['privateKey'],
+        );
+        $token2 = JwtTestHelper::signEs256Jwt(
+            ['alg' => 'ES256', 'kid' => 'kid_2'],
+            ['sub' => 'prn_2', 'exp' => (int) $now + 10_000, 'anon' => true],
+            $key2['privateKey'],
+        );
+
+        // Initial fetch caches kid_1
+        self::assertSame('prn_1', $verifier->verifyAnonToken($token1)->sub);
+        self::assertCount(1, $transport->requests);
+
+        // Advance past cacheTtlMs with upstream failing -> serves stale key1 and sets failureBackoff
+        $now += 310.0;
+        $mode = 'fail';
+        self::assertSame('prn_1', $verifier->verifyAnonToken($token1)->sub);
+        self::assertCount(2, $transport->requests);
+
+        // Within failureBackoffMs (5s later), unknown kid_2 MUST NOT trigger a forced refresh
+        $now += 5.0;
+        try {
+            $verifier->verifyAnonToken($token2);
+            self::fail('Expected unknown_kid during failureBackoff');
+        } catch (AnonSessionException $e) {
+            self::assertSame('unknown_kid', $e->errorCode);
+        }
+        self::assertCount(2, $transport->requests);
+
+        // Once failureBackoffMs elapses and upstream recovers, kid_2 triggers refresh and succeeds
+        $now += 30.0;
+        $mode = 'both';
+        self::assertSame('prn_2', $verifier->verifyAnonToken($token2)->sub);
+        self::assertCount(3, $transport->requests);
+    }
 }

@@ -507,8 +507,17 @@ final class JwksVerifier
         }
 
         $nowMs = $this->nowMs();
-        $canForceRefresh = $this->lastForcedRefreshMs === null
-            || ($nowMs - $this->lastForcedRefreshMs) >= $this->kidMissCooldownMs;
+        $hasEligibleStaleKeys = $this->cachedKeys !== []
+            && $this->cachedAtMs !== null
+            && ($nowMs - $this->cachedAtMs) <= $this->maxStaleMs;
+        $inFailureBackoffNow = $hasEligibleStaleKeys
+            && $this->lastFailedRefreshMs !== null
+            && ($nowMs - $this->lastFailedRefreshMs) < $this->failureBackoffMs;
+        $canForceRefresh = !$inFailureBackoffNow
+            && (
+                $this->lastForcedRefreshMs === null
+                || ($nowMs - $this->lastForcedRefreshMs) >= $this->kidMissCooldownMs
+            );
 
         if ($canForceRefresh) {
             $this->lastForcedRefreshMs = $nowMs;

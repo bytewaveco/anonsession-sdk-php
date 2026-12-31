@@ -56,6 +56,17 @@ final class AnonHttpClient
     }
 
     /**
+     * Explicitly updates the in-memory as_refresh cookie value held by this client instance.
+     *
+     * @param ?string $value Non-empty refresh cookie value, or null to clear.
+     * @return void
+     */
+    public function setRefreshCookie(?string $value): void
+    {
+        $this->refreshCookie = ($value !== null && $value !== '') ? $value : null;
+    }
+
+    /**
      * Returns the current in-memory as_refresh cookie value (for cookie-transport clients), or null.
      *
      * @return ?string
@@ -68,11 +79,15 @@ final class AnonHttpClient
     /**
      * Sends an authenticated JSON HTTP request relative to $baseUrl and decodes the response body.
      *
+     * Never mutates cookie state automatically; callers that manage cookie transport should commit
+     * the returned setCookieRefreshToken only after generation validation.
+     *
      * @param string $method HTTP method (for example 'GET', 'POST', 'PATCH').
      * @param string $path Relative API path (for example '/v1/sessions').
      * @param ?array<string, mixed> $body Optional JSON object body to serialize.
      * @param array<string, string> $extraHeaders Optional additional request headers.
-     * @return array{data: ?array<string, mixed>, response: HttpResponse}
+     * @param ?int $nowSec Optional Unix timestamp in seconds for evaluating Set-Cookie Expires attributes.
+     * @return array{data: ?array<string, mixed>, response: HttpResponse, hasSetCookieRefreshToken: bool, setCookieRefreshToken: ?string}
      * @throws AnonSessionException On network, non-2xx HTTP status, or JSON decode failure.
      */
     public function request(
@@ -80,19 +95,24 @@ final class AnonHttpClient
         string $path,
         ?array $body = null,
         array $extraHeaders = [],
+        ?int $nowSec = null,
     ): array {
-        return $this->requestUrl($method, $this->baseUrl . $path, $body, $extraHeaders, true);
+        return $this->requestUrl($method, $this->baseUrl . $path, $body, $extraHeaders, true, $nowSec);
     }
 
     /**
      * Sends a JSON HTTP request to an absolute URL (used both internally and for custom mintEndpoint proxies).
+     *
+     * Never mutates cookie state automatically; returns parsed as_refresh Set-Cookie metadata so callers
+     * can commit cookies strictly after generation validation.
      *
      * @param string $method HTTP method.
      * @param string $url Absolute target URL.
      * @param ?array<string, mixed> $body Optional JSON object body.
      * @param array<string, string> $extraHeaders Optional additional request headers.
      * @param bool $sendAuth Whether to attach Authorization: Bearer <apiKey>.
-     * @return array{data: ?array<string, mixed>, response: HttpResponse}
+     * @param ?int $nowSec Optional Unix timestamp in seconds for evaluating Set-Cookie Expires attributes.
+     * @return array{data: ?array<string, mixed>, response: HttpResponse, hasSetCookieRefreshToken: bool, setCookieRefreshToken: ?string}
      * @throws AnonSessionException On network, non-2xx HTTP status, or JSON decode failure.
      */
     public function requestUrl(
@@ -101,6 +121,7 @@ final class AnonHttpClient
         ?array $body = null,
         array $extraHeaders = [],
         bool $sendAuth = true,
+        ?int $nowSec = null,
     ): array {
         $headers = $extraHeaders;
         if ($sendAuth) {
@@ -121,10 +142,7 @@ final class AnonHttpClient
         }
 
         $response = $this->transport->send($method, $url, $headers, $encodedBody);
-
-        if ($this->persistCookies) {
-            $this->captureRefreshCookie($response);
-        }
+        $cookieUpdate = self::parseRefreshCookie($response, $nowSec);
 
         if ($response->status < 200 || $response->status >= 300) {
             [$code, $message] = self::readErrorDetails($response->body, $response->status);
@@ -138,7 +156,12 @@ final class AnonHttpClient
         }
 
         if (trim($response->body) === '') {
-            return ['data' => null, 'response' => $response];
+            return [
+                'data' => null,
+                'response' => $response,
+                'hasSetCookieRefreshToken' => $cookieUpdate['present'],
+                'setCookieRefreshToken' => $cookieUpdate['value'],
+            ];
         }
 
         try {
@@ -157,7 +180,12 @@ final class AnonHttpClient
         }
 
         /** @var array<string, mixed> $decoded */
-        return ['data' => $decoded, 'response' => $response];
+        return [
+            'data' => $decoded,
+            'response' => $response,
+            'hasSetCookieRefreshToken' => $cookieUpdate['present'],
+            'setCookieRefreshToken' => $cookieUpdate['value'],
+        ];
     }
 
     /**
@@ -324,8 +352,22 @@ final class AnonHttpClient
         return false;
     }
 
-    private function captureRefreshCookie(HttpResponse $response): void
+    /**
+     * Parses Set-Cookie headers on an HTTP response exclusively for the as_refresh cookie.
+     *
+     * Ignores all unrelated cookies. Returns present=true with value=null when as_refresh is explicitly
+     * cleared via an empty value, Max-Age<=0, or an Expires timestamp in the past.
+     *
+     * @param HttpResponse $response HTTP response containing zero or more Set-Cookie headers.
+     * @param ?int $nowSec Optional Unix timestamp in seconds (defaults to time()).
+     * @return array{present: bool, value: ?string}
+     */
+    public static function parseRefreshCookie(HttpResponse $response, ?int $nowSec = null): array
     {
+        $present = false;
+        $latestValue = null;
+        $effectiveNow = $nowSec ?? time();
+
         foreach ($response->getHeaderValues('set-cookie') as $setCookie) {
             $parts = explode(';', $setCookie);
             $pair = trim($parts[0]);
@@ -351,14 +393,17 @@ final class AnonHttpClient
                     }
                 } elseif (preg_match('/^expires\s*=\s*(.+)$/i', $attr, $m) === 1) {
                     $ts = strtotime(trim($m[1]));
-                    if ($ts !== false && $ts <= time()) {
+                    if ($ts !== false && $ts <= $effectiveNow) {
                         $cleared = true;
                     }
                 }
             }
 
-            $this->refreshCookie = $cleared ? null : $cookieValue;
+            $present = true;
+            $latestValue = $cleared ? null : $cookieValue;
         }
+
+        return ['present' => $present, 'value' => $latestValue];
     }
 
     /**

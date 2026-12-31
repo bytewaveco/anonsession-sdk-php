@@ -12,7 +12,7 @@ final class PolicyTest extends TestCase
 {
     public function testVersionConstantMatchesPackageRelease(): void
     {
-        self::assertSame('0.3.2', AnonSession::VERSION);
+        self::assertSame('0.3.4', AnonSession::VERSION);
     }
 
     public function testIsAllowedSigningAlgEnforcesStrictAllowlist(): void
